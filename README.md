@@ -73,7 +73,7 @@ entities:
 outdoor_entity: sensor.outside_temp_and_humidity_temperature
 ```
 
-Mode buttons call `climate.set_hvac_mode`. Fan buttons call `climate.set_fan_mode`. The **− / +** controls on Target, or **click / drag the dial** (classic and modern looks), call `climate.set_temperature`.
+Mode buttons call `climate.set_hvac_mode`. Fan buttons call `climate.set_fan_mode`. The **− / +** controls on Target, or **click / drag the dial** (classic and modern looks), call `climate.set_temperature`. Tapping **− / +** several times updates the card immediately and turns the target red. Two seconds after the last tap, the card sends that one setpoint. The target stays red until the thermostat accepts it, then returns to the normal color.
 
 Add extra climate entities under **Other thermostats**. Tap the title (HOME, Garage, …) to switch which thermostat this card controls.
 

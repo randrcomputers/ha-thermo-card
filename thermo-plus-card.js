@@ -364,7 +364,6 @@
     set hass(value) {
       const old = this._hassVal;
       this._hassVal = value;
-      this._syncDragToHass();
       this.requestUpdate("hass", old);
     }
 
@@ -411,6 +410,9 @@
       this._dragging = false;
       this._editSetpoint = false;
       this._editTimer = 0;
+      this._tempSendTimer = 0;
+      this._tempSending = false;
+      this._tempSendPending = false;
       this._selectedEntity = "";
       this._pickerOpen = false;
     }
@@ -433,12 +435,16 @@
       if (changed.has("hass") || changed.has("config")) {
         this._loadHistory();
       }
+      if (changed.has("hass") && this._dragTemps && !this._dragging) {
+        this._syncDragToHass();
+      }
     }
 
     disconnectedCallback() {
       super.disconnectedCallback();
       this._histKey = "";
       window.clearTimeout(this._editTimer);
+      this._flushTempSend();
     }
 
     _moreInfo(entityId) {
@@ -487,6 +493,7 @@
       if (!id) return;
       this._pickerOpen = false;
       if (id === this._activeEntity()) return;
+      this._flushTempSend();
       this._selectedEntity = id;
       this._dragTemps = null;
       this._editSetpoint = false;
@@ -822,28 +829,24 @@
       const st = this.hass?.states?.[this._activeEntity()];
       const attrs = st?.attributes || {};
       const drag = this._dragTemps;
-      if (drag.target != null) {
-        const live = parseNumber(attrs.temperature);
-        if (live != null && Math.abs(live - drag.target) < 0.15) {
-          this._dragTemps = null;
-          return;
-        }
-      } else if (drag.low != null || drag.high != null) {
-        const low = parseNumber(attrs.target_temp_low);
-        const high = parseNumber(attrs.target_temp_high);
-        const lowOk = drag.low == null || (low != null && Math.abs(low - drag.low) < 0.15);
-        const highOk = drag.high == null || (high != null && Math.abs(high - drag.high) < 0.15);
-        if (lowOk && highOk) {
-          this._dragTemps = null;
-          return;
-        }
-      }
-      if (Date.now() - (this._previewAt || 0) > 60000) {
+      const native = nativeUnit(this.hass, st);
+      const unit = displayUnit(this._cfg(), this.hass, st);
+      const close = (want, raw) => {
+        if (want == null) return true;
+        const shown = toDisplay(parseNumber(raw), native, unit);
+        return shown != null && Math.abs(shown - want) < 0.2;
+      };
+      const accepted =
+        drag.target != null
+          ? close(drag.target, attrs.temperature)
+          : close(drag.low, attrs.target_temp_low) && close(drag.high, attrs.target_temp_high);
+      if (accepted || Date.now() - (this._previewAt || 0) > 60000) {
         this._dragTemps = null;
+        this._editSetpoint = false;
       }
     }
 
-    async _nudge(delta) {
+    _nudge(delta) {
       const m = this._model();
       if (!m.cfg.entity || m.unavailable) return;
       const step = m.step;
@@ -851,19 +854,57 @@
         const low = (m.low ?? m.target ?? m.current) + (delta < 0 ? -step : 0);
         const high = (m.high ?? m.target ?? m.current) + (delta > 0 ? step : 0);
         this._previewSet({ low, high });
-        await this._applyTemps(low, high);
+        this._scheduleTempSend();
         return;
       }
       if (m.target == null) return;
       const next = snapTemp(m.target + delta * step, step, m.scaleMin, m.scaleMax);
       if (next == null) return;
       this._previewSet({ target: next });
-      await this._applyTemps(next);
+      this._scheduleTempSend();
     }
 
-    async _applyTemps(lowOrSingle, high) {
+    _scheduleTempSend() {
+      this._pendingEntity = this._activeEntity();
+      window.clearTimeout(this._tempSendTimer);
+      this._tempSendTimer = window.setTimeout(() => {
+        this._tempSendTimer = 0;
+        this._flushTempSend();
+      }, 2000);
+    }
+
+    _flushTempSend() {
+      window.clearTimeout(this._tempSendTimer);
+      this._tempSendTimer = 0;
+      if (this._tempSending) {
+        this._tempSendPending = true;
+        return;
+      }
+      const drag = this._dragTemps;
+      if (!drag) return;
+      const entityId = this._pendingEntity || this._activeEntity();
+      const low = drag.low;
+      const high = drag.high;
+      const target = drag.target;
+      this._tempSending = true;
+      const finish = () => {
+        this._tempSending = false;
+        if (!this._tempSendPending) return;
+        this._tempSendPending = false;
+        this._scheduleTempSend();
+      };
+      if (low != null && high != null) {
+        this._applyTemps(low, high, entityId).finally(finish);
+      } else if (target != null) {
+        this._applyTemps(target, undefined, entityId).finally(finish);
+      } else {
+        this._tempSending = false;
+      }
+    }
+
+    async _applyTemps(lowOrSingle, high, entityId) {
       const m = this._model();
-      const payload = { entity_id: m.cfg.entity };
+      const payload = { entity_id: entityId || m.cfg.entity };
       if (high != null) {
         payload.target_temp_low = fromDisplay(lowOrSingle, m.unit, m.native);
         payload.target_temp_high = fromDisplay(high, m.unit, m.native);
@@ -920,6 +961,8 @@
       ev.preventDefault();
       ev.stopPropagation();
       this._dragging = true;
+      window.clearTimeout(this._tempSendTimer);
+      this._tempSendTimer = 0;
       try {
         ev.currentTarget.setPointerCapture(ev.pointerId);
       } catch (_) {}
@@ -939,17 +982,9 @@
       try {
         ev.currentTarget.releasePointerCapture(ev.pointerId);
       } catch (_) {}
-      const drag = this._dragTemps;
-      if (drag && !this._busy) {
-        if (drag.low != null && drag.high != null) {
-          await this._applyTemps(drag.low, drag.high);
-        } else if (drag.target != null) {
-          await this._applyTemps(drag.target);
-        }
-      }
-      window.setTimeout(() => {
-        if (!this._dragging) this._dragTemps = null;
-      }, 1200);
+      this._previewAt = Date.now();
+      this._editSetpoint = true;
+      this._scheduleTempSend();
     }
 
     render() {
@@ -1063,11 +1098,11 @@
                     <span class="tile-k ${m.badge.kind}">${m.furnace}</span>
                     <span class="tile-v">${formatTemp(m.current, m.unit)}</span>
                   </div>
-                  <div class="tile target">
-                    <span class="tile-k">Target</span>
+                  <div class="tile target ${this._dragTemps ? "pending" : ""}">
+                    <span class="tile-k" style="color:${this._dragTemps ? "#ff2a1a" : ""}">${this._dragTemps ? "Sending" : "Target"}</span>
                     <div class="nudge">
                       <button class="adj" @click=${() => this._nudge(-1)} aria-label="Lower target">−</button>
-                      <span class="tile-v set">${m.dual
+                      <span class="tile-v set${this._dragTemps ? " pending" : ""}" style="color:${this._dragTemps ? "#ff2a1a" : "inherit"}">${m.dual
                           ? `${formatTempShort(m.low)}–${formatTempShort(m.high)}`
                           : formatTemp(m.target, m.unit)}</span>
                       <button class="adj" @click=${() => this._nudge(1)} aria-label="Raise target">+</button>
@@ -1235,7 +1270,7 @@
                 <span>Mode</span>
                 <strong>${MODE_LABEL[m.mode] || m.mode}</strong>
               </div>
-              <div class="t6-temp ${editing ? "setting" : ""}">${big}</div>
+              <div class="t6-temp ${this._dragTemps ? "pending" : ""} ${editing ? "setting" : ""}" style="color:${this._dragTemps ? "#ff2a1a" : ""}">${big}</div>
               <div class="t6-meta right">
                 <span>Fan</span>
                 <strong>${shortFan(m.fan)}</strong>
@@ -1359,7 +1394,7 @@
           ${this._scalePip(inDeg, cx, cy, 80, "#c4311b")}
           <circle cx="${cx}" cy="${cy}" r="32" fill="#efe8db" stroke="#b7ae9e" stroke-width="1"/>
           <text x="${cx}" y="${cy + 7}" text-anchor="middle" font-size="26" font-weight="800" font-family="Arial, Helvetica, sans-serif" fill="#2c261e">${esc(now)}</text>
-          <text x="${cx}" y="${cy + 22}" text-anchor="middle" font-size="8" font-weight="700" font-family="Arial, Helvetica, sans-serif" fill="#6a6256">SET ${esc(set)}°${esc(m.unit)}</text>
+          <text x="${cx}" y="${cy + 22}" text-anchor="middle" font-size="8" font-weight="700" font-family="Arial, Helvetica, sans-serif" fill="${this._dragTemps ? "#e23d2b" : "#6a6256"}">SET ${esc(set)}°${esc(m.unit)}</text>
         </svg>
       `;
     }
@@ -1399,7 +1434,7 @@
           ${this._setpointMark(setDeg, cx, cy, 92, accent)}
           ${this._scalePip(inDeg, cx, cy, 80, accent)}
           <text x="${cx}" y="${cy + 10}" text-anchor="middle" font-size="30" font-weight="800" font-family="Arial, Helvetica, sans-serif" fill="#f4f7fa">${esc(now)}</text>
-          <text x="${cx}" y="${cy + 26}" text-anchor="middle" font-size="9" font-weight="700" font-family="Arial" fill="#9aa7b4">SET ${esc(set)}°${esc(m.unit)}</text>
+          <text x="${cx}" y="${cy + 26}" text-anchor="middle" font-size="9" font-weight="700" font-family="Arial" fill="${this._dragTemps ? "#ff2a1a" : "#9aa7b4"}">SET ${esc(set)}°${esc(m.unit)}</text>
         </svg>
       `;
     }
@@ -1731,6 +1766,9 @@
         .t6-temp.setting {
           font-weight: 300;
         }
+        .t6-temp.pending {
+          color: #ff3b30;
+        }
         .t6-meta {
           display: flex;
           flex-direction: column;
@@ -1879,6 +1917,10 @@
           color: inherit;
           padding: 0;
           text-align: center;
+        }
+        .tile.target.pending .nudge .set,
+        .nudge .set.pending {
+          color: #ff2a1a !important;
         }
         .adj {
           width: 28px;
@@ -2196,15 +2238,38 @@
     }
   }
 
-  customElements.define("thermo-plus-card", ThermoPlusCard);
-  customElements.define("thermo-plus-card-editor", ThermoPlusCardEditor);
+  const existingCard = customElements.get("thermo-plus-card");
+  if (!existingCard) {
+    customElements.define("thermo-plus-card", ThermoPlusCard);
+  } else {
+    const proto = existingCard.prototype;
+    for (const name of Object.getOwnPropertyNames(ThermoPlusCard.prototype)) {
+      if (name === "constructor") continue;
+      const desc = Object.getOwnPropertyDescriptor(ThermoPlusCard.prototype, name);
+      if (desc) Object.defineProperty(proto, name, desc);
+    }
+    const walk = (root, found = []) => {
+      if (!root?.querySelectorAll) return found;
+      root.querySelectorAll("thermo-plus-card").forEach((el) => found.push(el));
+      root.querySelectorAll("*").forEach((el) => {
+        if (el.shadowRoot) walk(el.shadowRoot, found);
+      });
+      return found;
+    };
+    walk(document).forEach((el) => el.requestUpdate?.());
+  }
+  if (!customElements.get("thermo-plus-card-editor")) {
+    customElements.define("thermo-plus-card-editor", ThermoPlusCardEditor);
+  }
 
   window.customCards = window.customCards || [];
-  window.customCards.push({
-    type: "thermo-plus-card",
-    name: "Thermo Plus",
-    description: "Round thermostat card with heat/cool runtime and daily range history",
-    preview: true,
-    documentationURL: "https://github.com/randrcomputers/ha-thermo-card#readme",
-  });
+  if (!window.customCards.some((card) => card.type === "thermo-plus-card")) {
+    window.customCards.push({
+      type: "thermo-plus-card",
+      name: "Thermo Plus",
+      description: "Round thermostat card with heat/cool runtime and daily range history",
+      preview: true,
+      documentationURL: "https://github.com/randrcomputers/ha-thermo-card#readme",
+    });
+  }
 })();
