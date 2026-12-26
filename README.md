@@ -86,7 +86,7 @@ Set **Card size** to **50%** in the editor, or `size: 50` in YAML, to shrink the
 | Title | Selected thermostat name. Tap it to switch if `entities` has more than one |
 | Center number / indoor scale | `current_temperature` |
 | Red setpoint triangle (top scale) | Setpoint (`temperature`, or low/high in heat_cool) |
-| Idle / Target | Furnace action plus room temp, and the setpoint (− / +) |
+| Idle / Target | Furnace action plus room temp, and the setpoint (− / +). With **Show furnace stage** on, the label stays Heating or Cooling and adds Stage 1 or Stage 2 |
 | High / low dots | Today’s min / max, midnight to midnight |
 | Outdoor | Optional outdoor temperature sensor |
 | Heat today / Cool today | Time `hvac_action` was heating or cooling since midnight |
@@ -116,6 +116,10 @@ All of these are in the visual editor. YAML names match the editor labels below.
 | `show_history` | Show daily range history | no | `false` | Daily high–low stems (makes the card taller) |
 | `show_outdoor` | Show outdoor temperature | no | `true` | Hide the outdoor tile |
 | `show_humidity` | Show humidity | no | `true` | Indoor humidity tile |
+| `show_furnace_stage` | Show furnace stage | no | `false` | While heating or cooling, keep Heating or Cooling and add Stage 1 or Stage 2 |
+| `stage_entity` | Furnace stage or power sensor | no | — | Stage text (`Stage 1`, `1`, `2`) or a power sensor in W / kW |
+| `stage_1_watts` | Stage 1 starts at (watts) | no | `80` | Power at or above this is Stage 1. Used only with a power sensor |
+| `stage_2_watts` | Stage 2 starts at (watts) | no | `350` | Power at or above this is Stage 2. Used only with a power sensor |
 
 ### Example with every option
 
@@ -135,7 +139,10 @@ show_history: false
 show_dial: true
 show_outdoor: true
 show_humidity: true
+show_furnace_stage: false
 ```
+
+Furnace stage is optional. Turn on **Show furnace stage** and pick a sensor. The status label then reads like `Heating Stage 1`. A text sensor can report `Stage 1` or `2`. A power sensor uses the two watt thresholds: below Stage 1 is treated as idle, at or above Stage 2 is Stage 2. If the thermostat itself exposes a stage attribute, the card can use that when no stage sensor is set.
 
 ## Requirements
 

@@ -15,6 +15,9 @@
     show_dial: true,
     show_outdoor: true,
     show_humidity: true,
+    show_furnace_stage: false,
+    stage_1_watts: 80,
+    stage_2_watts: 350,
     unit_system: "auto",
   });
 
@@ -267,6 +270,63 @@
     if (action === "drying") return "Drying";
     if (mode === "off" || action === "off") return "Off";
     return "Idle";
+  }
+
+  function prettyStage(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text) return null;
+    const compact = text.toLowerCase().replace(/[_-]+/g, " ");
+    const numbered = compact.match(/^(?:heat(?:ing)?\s*)?(?:stage\s*)?([12])$/);
+    if (numbered) return `Stage ${numbered[1]}`;
+    const named = compact.match(/\bstage\s*([12])\b/);
+    if (named) return `Stage ${named[1]}`;
+    if (compact === "idle" || compact === "off" || compact === "standby") return "Idle";
+    return text;
+  }
+
+  function stageFromPower(watts, stage1, stage2) {
+    if (watts == null || !Number.isFinite(watts)) return null;
+    const low = Number(stage1);
+    const high = Number(stage2);
+    const stage1At = Number.isFinite(low) ? low : 80;
+    const stage2At = Number.isFinite(high) ? high : 350;
+    if (watts >= stage2At) return "Stage 2";
+    if (watts >= stage1At) return "Stage 1";
+    return "Idle";
+  }
+
+  function furnaceStage(hass, cfg, attrs) {
+    if (cfg?.show_furnace_stage !== true) return null;
+    const st = entityState(hass, cfg.stage_entity);
+    if (st && !["unavailable", "unknown"].includes(String(st.state))) {
+      const unit = unitOf(st);
+      const n = parseNumber(st.state);
+      const powerish =
+        unit === "w" ||
+        unit === "kw" ||
+        unit === "watt" ||
+        unit === "watts" ||
+        st.attributes?.device_class === "power";
+      if (n != null && powerish) {
+        return stageFromPower(unit === "kw" ? n * 1000 : n, cfg.stage_1_watts, cfg.stage_2_watts);
+      }
+      const text = prettyStage(st.state);
+      if (text) return text;
+    }
+    const raw =
+      attrs?.stage ??
+      attrs?.hvac_stage ??
+      attrs?.current_stage ??
+      attrs?.heat_stage ??
+      attrs?.equipment_stage;
+    return prettyStage(raw);
+  }
+
+  function furnaceDisplay(action, mode, stage) {
+    const base = furnaceState(action, mode);
+    if (!stage || stage === "Idle") return base;
+    if (action === "heating" || action === "cooling") return `${base} ${stage}`;
+    return base;
   }
 
   function fluidColors(action, look) {
@@ -644,7 +704,7 @@
             : cfg.name || attrs.friendly_name || "Thermostat",
         canSwitch: climateIds(this.config).length > 1,
         badge: actionBadge(action, mode, current, dual ? (low + high) / 2 : target),
-        furnace: furnaceState(action, mode),
+        furnace: furnaceDisplay(action, mode, furnaceStage(this.hass, cfg, attrs)),
       };
     }
 
@@ -1094,7 +1154,7 @@
 
               <div class="info-col">
                 <div class="tiles">
-                  <div class="tile" @click=${() => this._moreInfo(m.cfg.entity)}>
+                  <div class="tile" @click=${() => this._moreInfo(m.cfg.show_furnace_stage && m.cfg.stage_entity ? m.cfg.stage_entity : m.cfg.entity)}>
                     <span class="tile-k ${m.badge.kind}">${m.furnace}</span>
                     <span class="tile-v">${formatTemp(m.current, m.unit)}</span>
                   </div>
@@ -1886,6 +1946,7 @@
           letter-spacing: 0.04em;
           font-weight: 650;
           line-height: 1.2;
+          max-width: 100%;
         }
         .tile-k.heat {
           color: #ff9448;
@@ -2212,6 +2273,21 @@
             { name: "show_history", selector: { boolean: {} } },
             { name: "show_outdoor", selector: { boolean: {} } },
             { name: "show_humidity", selector: { boolean: {} } },
+            { name: "show_furnace_stage", selector: { boolean: {} } },
+            {
+              name: "stage_entity",
+              selector: {
+                entity: { domain: ["sensor", "binary_sensor"] },
+              },
+            },
+            {
+              name: "stage_1_watts",
+              selector: { number: { min: 0, max: 5000, step: 1, mode: "box" } },
+            },
+            {
+              name: "stage_2_watts",
+              selector: { number: { min: 0, max: 8000, step: 1, mode: "box" } },
+            },
           ]}
           .computeLabel=${(s) =>
             ({
@@ -2231,6 +2307,10 @@
               show_history: "Show daily range history",
               show_outdoor: "Show outdoor temperature",
               show_humidity: "Show humidity",
+              show_furnace_stage: "Show furnace stage",
+              stage_entity: "Furnace stage or power sensor (optional)",
+              stage_1_watts: "Stage 1 starts at (watts)",
+              stage_2_watts: "Stage 2 starts at (watts)",
             })[s.name] || s.name}
           @value-changed=${this._valueChanged}
         ></ha-form>
@@ -2238,10 +2318,13 @@
     }
   }
 
+  const CARD_BUILD = 42;
   const existingCard = customElements.get("thermo-plus-card");
   if (!existingCard) {
     customElements.define("thermo-plus-card", ThermoPlusCard);
-  } else {
+    customElements.get("thermo-plus-card").cardBuild = CARD_BUILD;
+  } else if ((existingCard.cardBuild || 0) <= CARD_BUILD) {
+    existingCard.cardBuild = CARD_BUILD;
     const proto = existingCard.prototype;
     for (const name of Object.getOwnPropertyNames(ThermoPlusCard.prototype)) {
       if (name === "constructor") continue;
